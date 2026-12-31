@@ -7,9 +7,11 @@ enum TypingMode: String, Codable, CaseIterable {
     case pinyin = "中文"
     case english = "英文"
 
-    static func resolve(id: String, language: String) -> Self {
+    static func resolve(id: String, language: String, preferSystemChinese: Bool = false) -> Self {
         let name = id.lowercased()
-        if name.contains("pinyin") || name.hasSuffix(".itabc") { return .pinyin }
+        if name.contains("pinyin") || name.hasSuffix(".itabc") {
+            return preferSystemChinese ? .system : .pinyin
+        }
         if name.hasPrefix("com.apple.keylayout.") &&
             (language.hasPrefix("en") || ["com.apple.keylayout.abc", "com.apple.keylayout.us"].contains(name)) {
             return .english
@@ -23,6 +25,23 @@ enum Board: String, Codable, CaseIterable {
     case nine = "九宫格"
     case digits = "数字"
     case symbols = "符号"
+
+    static let mainLayouts: [Board] = [.full, .touch, .nine]
+
+    var shortTitle: String {
+        switch self {
+        case .full: return "全键盘"
+        case .touch: return "全拼"
+        case .nine: return "九宫格"
+        case .digits: return "数字"
+        case .symbols: return "符号"
+        }
+    }
+}
+
+enum FullKeyboardStyle: String, Codable, CaseIterable {
+    case centered = "平板居中（倒 T 方向键）"
+    case standard = "标准 MacBook"
 }
 struct Shortcut: Codable, Identifiable, Equatable {
     var id = UUID().uuidString
@@ -76,9 +95,47 @@ struct Preferences: Codable, Equatable {
         }
     }
 
+    var pinnedLayouts: [Board]?
+
+    func showsPinnedLayout(_ layout: Board) -> Bool {
+        if let pinned = pinnedLayouts {
+            return pinned.contains(layout)
+        }
+        return layout == qwerty || (layout == .nine && self[showsTool: Board.nine.rawValue])
+    }
+
+    mutating func setPinnedLayout(_ layout: Board, shown: Bool) {
+        var current = pinnedLayouts ?? Board.mainLayouts.filter { showsPinnedLayout($0) }
+        current = current.filter { Board.mainLayouts.contains($0) }
+        if shown {
+            if !current.contains(layout) {
+                current.append(layout)
+                current.sort {
+                    (Board.mainLayouts.firstIndex(of: $0) ?? 0) < (Board.mainLayouts.firstIndex(of: $1) ?? 0)
+                }
+            }
+        } else {
+            current.removeAll { $0 == layout }
+        }
+        pinnedLayouts = current
+        if layout == .nine { self[showsTool: Board.nine.rawValue] = shown }
+    }
+
     func toolbarLayouts(compact: Bool) -> [Board] {
+        if let pinned = pinnedLayouts {
+            let valid = pinned.filter { Board.mainLayouts.contains($0) }
+            if valid.isEmpty { return [] }
+            if !compact || valid.count <= 2 { return valid }
+            // In narrow panels (e.g., Nine-Key), show current + next pinned layout to avoid crowding.
+            if let idx = valid.firstIndex(of: board) {
+                let next = valid[(idx + 1) % valid.count]
+                return [valid[idx], next]
+            }
+            return Array(valid.prefix(2))
+        }
         // Hiding the tab leaves the current layout and its return path intact.
         guard self[showsTool: Board.nine.rawValue] else { return board == qwerty ? [] : [qwerty] }
+        if compact && board == .touch { return [.touch, .nine] }
         return compact ? [board == .nine ? qwerty : .nine] : [qwerty, .nine]
     }
 
@@ -120,9 +177,37 @@ struct Preferences: Codable, Equatable {
     var sounds = UserDefaults.standard.object(forKey: "KeySounds") as? Bool ?? true
     var haptics = UserDefaults.standard.object(forKey: "KeyHaptics") as? Bool ?? true
     var auto = UserDefaults.standard.object(forKey: "AutoShowOnFocus") as? Bool ?? true
+    var windowAvoidance: WindowAvoidanceMode?
+    var expandWindowOnHide: Bool?
+    var systemChinese: Bool?
+    var fullStyle: FullKeyboardStyle?
+    var showAccessBadge: Bool?
+    var effectiveWindowAvoidance: WindowAvoidanceMode {
+        get { windowAvoidance ?? .portrait }
+        set { windowAvoidance = newValue }
+    }
+    var effectiveExpandWindowOnHide: Bool {
+        get { expandWindowOnHide ?? true }
+        set { expandWindowOnHide = newValue }
+    }
+    var usesSystemChinese: Bool {
+        get { systemChinese == true }
+        set { systemChinese = newValue }
+    }
+    var effectiveFullStyle: FullKeyboardStyle {
+        get { fullStyle ?? .centered }
+        set { fullStyle = newValue }
+    }
+    var showsAccessBadge: Bool {
+        get { showAccessBadge == true }
+        set { showAccessBadge = newValue }
+    }
     // Switching temporarily to numbers or symbols should not move the keys.
     var usesNineSize: Bool {
         board == .nine || ((board == .digits || board == .symbols) && letters == .nine)
+    }
+    var usesTouchSize: Bool {
+        board == .touch || ((board == .digits || board == .symbols) && letters == .touch)
     }
     var supportsGlide: Bool { board == .full || board == .touch }
 }
@@ -179,6 +264,7 @@ struct Preferences: Codable, Equatable {
     }
     @Published var secure = false
     @Published var needsAccess = false
+    @Published var windowFitted = false
     @Published var commitHint: String?
     @Published var fn = false
     @Published var size = ""
@@ -196,6 +282,7 @@ struct Preferences: Codable, Equatable {
         return sourceMode
     }
     var usesNineSize: Bool { !secure && prefs.usesNineSize }
+    var usesTouchSize: Bool { !secure && prefs.usesTouchSize }
     var showsNumberPad: Bool { board == .digits && prefs.letters == .nine && panel.isEmpty }
     var showsLayoutSwitch: Bool {
         !secure && strip == .normal && raw.isEmpty && panel.isEmpty
@@ -272,7 +359,7 @@ struct TopStrip: View {
         "粘贴": "doc.on.clipboard", "全选": "text.badge.checkmark", "撤销": "arrow.uturn.backward",
         "重做": "arrow.uturn.forward", "关闭标签": "xmark.rectangle", "剪切": "scissors", "滑行": "scribble", "设置": "gearshape",
         "收起": "keyboard.chevron.compact.down", "授权": "lock.open", "取消": "xmark.circle", "声音": "speaker.wave.2",
-        "振动": "waveform",
+        "振动": "waveform", WindowAvoidanceTool.id: WindowAvoidanceTool.symbol,
     ]
     @ViewBuilder func tool(_ id: String) -> some View {
         let p = model.prefs
@@ -282,6 +369,7 @@ struct TopStrip: View {
         let active =
             model.panel == id || (id == "Fn" && model.fn) || (id == "滑行" && p.glide && model.canGlide)
             || (id == "声音" && p.sounds) || (id == "振动" && p.haptics)
+            || (id == WindowAvoidanceTool.id && model.windowFitted)
         if let item = p.shortcuts.first(where: { $0.id == id }) {
             ShortcutButton(model: model, shortcut: item) {
                 Text(item.name).font(.system(size: 14, weight: .medium)).padding(.horizontal, 5)
@@ -302,7 +390,11 @@ struct TopStrip: View {
                 .foregroundStyle(active || id == "授权" ? Color.accentColor : ink)
                 .background(active ? Color.accentColor.opacity(0.12) : .clear, in: RoundedRectangle(cornerRadius: 9))
                 .contentShape(Rectangle())
-            }.help(id == "模式" ? "切换系统输入源 · " + model.sourceName : id).accessibilityLabel(title)
+            }.help(
+                id == "模式" ? "切换系统输入源 · " + model.sourceName
+                    : id == WindowAvoidanceTool.id ? (model.windowFitted ? "恢复前台窗口" : "将前台窗口适配到键盘上方")
+                    : id
+            ).accessibilityLabel(title)
                 .disabled(
                     (id == "滑行" && !model.canGlide) || (id == "简繁" && model.mode != .pinyin)
                         || (id == "Fn" && model.board != .full))
@@ -311,18 +403,26 @@ struct TopStrip: View {
     private func layoutSwitch(_ layouts: [Board]) -> some View {
         HStack(spacing: 2) {
             ForEach(layouts, id: \.self) { layout in
-                let selected = model.board == layout || (layout == .nine && model.showsNumberPad)
+                let selected = model.board == layout
+                    || (layout == .nine && model.showsNumberPad)
+                    || ((model.board == .digits || model.board == .symbols) && model.prefs.letters == layout)
                 Button {
-                    if model.board != layout { model.action?(layout.rawValue) }
+                    if model.board != layout {
+                        model.action?(layout.rawValue)
+                    } else if layout == .touch {
+                        model.action?("切换全拼尺寸")
+                    }
                 } label: {
-                    Text(layout == .touch ? "全拼" : layout == .full ? "全键盘" : "九宫格")
+                    Text(layout.shortTitle)
                         .font(.system(size: 13, weight: selected ? .semibold : .medium))
-                        .frame(width: 58, height: 30)
+                        .lineLimit(1)
+                        .padding(.horizontal, 9)
+                        .frame(minWidth: 46, minHeight: 30)
                         .foregroundStyle(selected ? Color.accentColor : ink)
                         .background(selected ? Color.accentColor.opacity(0.16) : .clear,
                                     in: RoundedRectangle(cornerRadius: 8))
                         .contentShape(Rectangle())
-                }.help(layout.rawValue)
+                }.help(layout == .touch && model.board == .touch ? "再次点击切换手机小尺寸 / 标准尺寸" : layout.rawValue)
                     .accessibilityAddTraits(selected ? .isSelected : [])
             }
         }.padding(2).background(toolBackground, in: RoundedRectangle(cornerRadius: 10))
@@ -354,12 +454,14 @@ struct TopStrip: View {
                             .background(toolBackground, in: RoundedRectangle(cornerRadius: 9))
                     }
                 }
-                Button { model.action?("快捷键") } label: {
-                    Text("快捷键").font(.system(size: 13, weight: .medium))
-                        .frame(width: 50, height: 32)
-                        .background(toolBackground, in: RoundedRectangle(cornerRadius: 9))
-                        .contentShape(Rectangle())
-                }.help("打开组合快捷键")
+                if model.prefs[showsTool: "快捷键"] {
+                    Button { model.action?("快捷键") } label: {
+                        Text("快捷键").font(.system(size: 13, weight: .medium))
+                            .frame(width: 50, height: 32)
+                            .background(toolBackground, in: RoundedRectangle(cornerRadius: 9))
+                            .contentShape(Rectangle())
+                    }.help("打开组合快捷键")
+                }
             }
             if model.secure {
                 Image(systemName: "lock.fill").foregroundStyle(.secondary)
@@ -467,7 +569,7 @@ struct TopStrip: View {
                 Text(previewHint)
                     .foregroundStyle(model.usesNineSize ? ink : Color.secondary).lineLimit(1).minimumScaleFactor(0.8)
             } else {
-                if model.needsAccess { tool("授权") }
+                if model.needsAccess && model.prefs.showsAccessBadge { tool("授权") }
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 5) {
                         ForEach(model.prefs.order.filter { model.prefs[showsTool: $0] }, id: \.self) { id in
@@ -475,6 +577,13 @@ struct TopStrip: View {
                         }
                     }.fixedSize()
                 }.frame(height: 34)
+            }
+            if model.previewText == nil && !model.secure && model.raw.isEmpty
+                && model.strip == .normal && model.panel != "快捷键"
+                && model.prefs[showsTool: WindowAvoidanceTool.id]
+            {
+                Divider().frame(height: 18)
+                tool(WindowAvoidanceTool.id)
             }
             Divider().frame(height: 18)
             if model.previewText == nil {
@@ -527,6 +636,9 @@ struct KeyboardSettings: View {
                         Picker("默认布局", selection: $model.prefs.board) {
                             ForEach(Board.allCases, id: \.self) { Text($0.rawValue) }
                         }
+                        Picker("完整键盘风格", selection: $model.prefs.effectiveFullStyle) {
+                            ForEach(FullKeyboardStyle.allCases, id: \.self) { Text($0.rawValue) }
+                        }
                         Toggle("触屏全拼显示数字行", isOn: $model.prefs.numberRow).disabled(model.board != .touch)
                         Toggle("聚焦输入框时自动显示", isOn: $model.prefs.auto)
                         HStack {
@@ -544,6 +656,13 @@ struct KeyboardSettings: View {
                         Toggle("按键音", isOn: $model.prefs.sounds)
                         Toggle("触感反馈", isOn: $model.prefs.haptics)
                     }
+                    Section("窗口适配") {
+                        Picker("窗口自动避让键盘", selection: $model.prefs.effectiveWindowAvoidance) {
+                            ForEach(WindowAvoidanceMode.allCases, id: \.self) { Text($0.rawValue) }
+                        }
+                        Toggle("收起键盘时自动充满屏幕", isOn: $model.prefs.effectiveExpandWindowOnHide)
+                        Text("弹出键盘时将前台窗口调整到键盘上方，收起时自动恢复或充满屏幕；也可点顶栏「适配窗口」按钮手动触发。需辅助功能权限。").foregroundStyle(.secondary)
+                    }
                 case 1:
                     Section("手势") {
                         Toggle("滑行输入", isOn: $model.prefs.glide).disabled(!model.canGlide)
@@ -560,9 +679,10 @@ struct KeyboardSettings: View {
                     }
                 case 2:
                     Section("内置拼音") {
+                        Toggle("全拼使用系统原生输入法", isOn: $model.prefs.usesSystemChinese)
                         Toggle("输出繁体中文", isOn: $model.prefs.traditional)
                         Toggle("使用中文标点", isOn: $model.prefs.punctuation)
-                        Text("全拼用数字选词。九宫格用 2–9 输入拼音，点左侧读音筛选，回车输入数字原文。空格选当前页首词。").foregroundStyle(.secondary)
+                        Text("开启原生输入法后，完整键盘和触屏全拼直接使用系统候选栏，九宫格仍使用内置拼音。九宫格用 2–9 输入拼音，点左侧读音筛选，回车输入数字原文，空格选首词。").foregroundStyle(.secondary)
                     }
                     Section("模糊拼音") {
                         LazyVGrid(columns: [GridItem(), GridItem()], alignment: .leading, spacing: 12) {
@@ -585,10 +705,21 @@ struct KeyboardSettings: View {
                 case 4:
                     ShortcutConfiguration(model: model)
                 default:
-                    Section("顶栏入口") {
-                        toolbarToggle(Board.nine.rawValue)
+                    Section("顶栏布局快速切换") {
+                        ForEach(Board.mainLayouts, id: \.self) { layout in
+                            Toggle(layout.rawValue + "（" + layout.shortTitle + "）", isOn: Binding(
+                                get: { model.prefs.showsPinnedLayout(layout) },
+                                set: { model.prefs.setPinnedLayout(layout, shown: $0) }
+                            )).toggleStyle(.checkbox)
+                        }
+                        Text("可任意勾选 1–3 个布局直接显示在顶栏，方便一键切换；全部取消则隐藏布局切换条。").foregroundStyle(.secondary)
+                    }
+                    Section("顶栏固定入口") {
                         toolbarToggle(Shortcut.voice.id, title: model.prefs.voiceButtonTitle)
-                        Text("取消勾选只隐藏入口，保留当前布局和语音快捷键。").foregroundStyle(.secondary)
+                        toolbarToggle("快捷键")
+                        toolbarToggle(WindowAvoidanceTool.id)
+                        Toggle("未授权提醒（锁图标）", isOn: $model.prefs.showsAccessBadge).toggleStyle(.checkbox)
+                        Text("取消勾选只隐藏顶栏按钮，不影响对应功能或自动避让设置。").foregroundStyle(.secondary)
                     }
                     Section {
                         Button("添加组合快捷键…", systemImage: "plus") { model.editing = Shortcut() }
@@ -696,7 +827,7 @@ enum PanelSizePreset: Int, CaseIterable {
         }
     }
 
-    func size(for vf: CGSize, nine: Bool) -> CGSize {
+    func size(for vf: CGSize, nine: Bool, touch: Bool = false, numberRow: Bool = false) -> CGSize {
         if nine {
             // Four rows with three letter columns and a narrower editing column.
             // Scale the keypad as a unit, before adding the optional scratchpad.
@@ -710,6 +841,40 @@ enum PanelSizePreset: Int, CaseIterable {
             let height = min(maxHeight, (vf.width - 16) / ratio)
             return CGSize(width: height * ratio, height: height)
         }
+        if touch {
+            // Mobile/tablet 26-key proportions (4 typing rows + 32-34pt iPhone-style chin bar + 44pt top bar):
+            // - compact: true iPhone 16 Pro Max floating 26-key (~416x286pt, one-handed)
+            // - standard/wide: iPad mini 8.3" full-width proportions (~50-54pt tall keys)
+            let isPortrait = vf.height > vf.width
+            if self == .compact {
+                return NSSize(width: min(vf.width - 16, 416),
+                              height: min(vf.height * 0.38, 286) + (numberRow ? 34 : 0))
+            }
+            if isPortrait {
+                switch self {
+                case .compact:
+                    return NSSize(width: min(vf.width - 16, 416),
+                                  height: min(vf.height * 0.38, 286) + (numberRow ? 34 : 0))
+                case .standard:
+                    return NSSize(width: min(vf.width - 16, 746),
+                                  height: min(vf.height * 0.40, 314) + (numberRow ? 40 : 0))
+                case .wide:
+                    return NSSize(width: min(vf.width - 12, 750),
+                                  height: min(vf.height * 0.44, 344) + (numberRow ? 44 : 0))
+                }
+            }
+            switch self {
+            case .compact:
+                return NSSize(width: min(vf.width - 16, 416),
+                              height: min(vf.height * 0.38, 286) + (numberRow ? 34 : 0))
+            case .standard:
+                return NSSize(width: min(vf.width - 28, 860),
+                              height: min(vf.height * 0.43, 296) + (numberRow ? 38 : 0))
+            case .wide:
+                return NSSize(width: min(vf.width - 20, 1020),
+                              height: min(vf.height * 0.46, 326) + (numberRow ? 42 : 0))
+            }
+        }
         switch self {
         case .compact:
             return NSSize(width: min(vf.width - 32, 740), height: min(vf.height * 0.36, 300))
@@ -722,23 +887,43 @@ enum PanelSizePreset: Int, CaseIterable {
 }
 
 struct PanelSizing {
+    enum Bucket {
+        case full, touch, nine
+
+        var prefix: String {
+            switch self {
+            case .full: return ""
+            case .touch: return "Touch"
+            case .nine: return "NineKey"
+            }
+        }
+    }
+
     var preset: PanelSizePreset
     var custom: CGSize?
     var usingCustom: Bool
     var title: String { usingCustom && custom != nil ? "自定" : preset.title }
 
-    init(nine: Bool, defaults: UserDefaults = .standard) {
-        let prefix = nine ? "NineKey" : ""
+    init(bucket: Bucket, defaults: UserDefaults = .standard) {
+        let prefix = bucket.prefix
         preset = PanelSizePreset(rawValue: defaults.object(forKey: prefix + "PanelSize") as? Int ?? 1) ?? .standard
         custom = defaults.string(forKey: prefix + "CustomPanelSize").map(NSSizeFromString)
         usingCustom = defaults.bool(forKey: prefix + "UsesCustomSize") && custom != nil
     }
 
-    func save(nine: Bool, defaults: UserDefaults = .standard) {
-        let prefix = nine ? "NineKey" : ""
+    init(nine: Bool, defaults: UserDefaults = .standard) {
+        self.init(bucket: nine ? .nine : .full, defaults: defaults)
+    }
+
+    func save(bucket: Bucket, defaults: UserDefaults = .standard) {
+        let prefix = bucket.prefix
         defaults.set(preset.rawValue, forKey: prefix + "PanelSize")
         defaults.set(usingCustom, forKey: prefix + "UsesCustomSize")
         if let custom { defaults.set(NSStringFromSize(custom), forKey: prefix + "CustomPanelSize") }
+    }
+
+    func save(nine: Bool, defaults: UserDefaults = .standard) {
+        save(bucket: nine ? .nine : .full, defaults: defaults)
     }
 
     mutating func cycle() {
@@ -761,10 +946,10 @@ enum KeyboardGeometry {
     }
 
     static func resized(_ frame: CGRect, corner: Corner, delta: CGPoint, in limit: CGRect,
-                        nine: Bool = false, previewHeight: CGFloat = 0) -> CGRect {
+                        nine: Bool = false, touch: Bool = false, previewHeight: CGFloat = 0) -> CGRect {
         let requested = CGSize(width: frame.width + (corner.left ? -delta.x : delta.x),
                                height: frame.height + (corner.top ? delta.y : -delta.y))
-        let fitted = fit(requested, in: limit.size, nine: nine, previewHeight: previewHeight)
+        let fitted = fit(requested, in: limit.size, nine: nine, touch: touch, previewHeight: previewHeight)
         let width = min(fitted.width, corner.left ? frame.maxX - limit.minX : limit.maxX - frame.minX)
         let height = min(fitted.height, corner.top ? limit.maxY - frame.minY : frame.maxY - limit.minY)
         return CGRect(x: corner.left ? frame.maxX - width : frame.minX,
@@ -781,16 +966,235 @@ enum KeyboardGeometry {
     }
 
     static func fit(_ size: CGSize, in available: CGSize, nine: Bool = false,
-                    previewHeight: CGFloat = 0) -> CGSize {
-        CGSize(
-            width: min(available.width, max(nine ? 384 : 530, size.width.rounded())),
+                    touch: Bool = false, previewHeight: CGFloat = 0) -> CGSize {
+        let minWidth: CGFloat = nine ? 384 : touch ? 360 : 530
+        let minHeight: CGFloat = (nine ? 300 : touch ? 210 : 240) + previewHeight
+        return CGSize(
+            width: min(available.width, max(minWidth, size.width.rounded())),
             height: min(max(1, available.height - 2 * gripSize.height),
-                        max((nine ? 300 : 240) + previewHeight, size.height.rounded())))
+                        max(minHeight, size.height.rounded())))
     }
 
     static func frame(size: CGSize, bottomCenter: CGPoint, in limit: CGRect) -> CGRect {
         CGRect(x: max(limit.minX, min(bottomCenter.x - size.width / 2, limit.maxX - size.width)),
                y: max(limit.minY, min(bottomCenter.y, limit.maxY - size.height)),
                width: size.width, height: size.height)
+    }
+}
+
+/// Pure phone/tablet 26-key QWERTY geometry:
+/// - Equal 1.0u letter width across Q-P (10), A-L (9 with exact 0.5u side stagger), and Z-M (7).
+/// - Symmetric Shift & Backspace (~1.5u) with extra side separation from Z and M.
+/// - Clean Row 4 ([123, 符号, space(4.40u), comma, dot, return]) with compact left side.
+/// - Authentic iPhone-style bottom chin row ([globe, emoji] on left, [size-toggle, dismiss] on right).
+enum TouchKeyboardLayout {
+    /// Main bottom typing row: [123, 符号, space, comma, dot, return] (exact sum = 10.0)
+    static let bottomWeights: [CGFloat] = [1.15, 1.05, 4.40, 0.85, 0.85, 1.70]
+
+    static func rowFrames(in bounds: CGRect, hasNumberRow: Bool) -> [[CGRect]] {
+        let compactPhone = bounds.width < 500
+        let padX: CGFloat = compactPhone ? 5 : 8
+        let padY: CGFloat = compactPhone ? 5 : 7
+        let gapX: CGFloat = compactPhone ? 4 : 6
+        let gapY: CGFloat = compactPhone ? 6 : 8
+        let chinGap: CGFloat = compactPhone ? 4 : 5
+        let chinH: CGFloat = compactPhone ? 30 : 32
+        let sideExtraGap: CGFloat = compactPhone ? 2 : 4
+        let availW = max(100, bounds.width - padX * 2)
+        let availH = max(80, bounds.height - padY * 2)
+        let keysAvailH = max(60, availH - chinH - chinGap)
+
+        let rowWeights: [CGFloat] = hasNumberRow ? [0.76, 1.0, 1.0, 1.0, 1.0] : [1.0, 1.0, 1.0, 1.0]
+        let totalRowW = rowWeights.reduce(0, +)
+        let usableH = keysAvailH - gapY * CGFloat(rowWeights.count - 1)
+        let unitW = (availW - gapX * 9) / 10
+        let letterW = floor(unitW)
+        // Distribute sub-pixel rounding symmetrically so the 10-column block stays centered.
+        let tenRowW = letterW * 10 + gapX * 9
+        let blockLeft = padX + floor((availW - tenRowW) / 2)
+        let blockRight = blockLeft + tenRowW
+
+        func tenColumnRow(y: CGFloat, h: CGFloat) -> [CGRect] {
+            var rects: [CGRect] = []
+            rects.reserveCapacity(10)
+            var x = blockLeft
+            for _ in 0..<10 {
+                rects.append(CGRect(x: x, y: y, width: letterW, height: h))
+                x += letterW + gapX
+            }
+            return rects
+        }
+
+        var result: [[CGRect]] = []
+        var y = padY
+        var rowIdx = 0
+
+        func nextRowHeight() -> CGFloat {
+            let h = (rowIdx == rowWeights.count - 1)
+                ? max(20, padY + keysAvailH - y)
+                : floor(usableH * (rowWeights[rowIdx] / totalRowW))
+            rowIdx += 1
+            return h
+        }
+
+        // Optional number row (10 equal keys)
+        if hasNumberRow {
+            let rh = nextRowHeight()
+            result.append(tenColumnRow(y: y, h: rh))
+            y += rh + gapY
+        }
+
+        // Row 1: Q W E R T Y U I O P (10 equal keys)
+        do {
+            let rh = nextRowHeight()
+            result.append(tenColumnRow(y: y, h: rh))
+            y += rh + gapY
+        }
+
+        // Row 2: A S D F G H J K L (9 equal keys, exact 0.5-pitch stagger inset on both sides)
+        do {
+            let rh = nextRowHeight()
+            let nineW = letterW * 9 + gapX * 8
+            var x = blockLeft + floor((tenRowW - nineW) / 2)
+            var rects: [CGRect] = []
+            rects.reserveCapacity(9)
+            for _ in 0..<9 {
+                rects.append(CGRect(x: x, y: y, width: letterW, height: rh))
+                x += letterW + gapX
+            }
+            result.append(rects)
+            y += rh + gapY
+        }
+
+        // Row 3: Shift + Z X C V B N M + Backspace (7 centered equal letters + symmetric side keys)
+        do {
+            let rh = nextRowHeight()
+            let sevenW = letterW * 7 + gapX * 6
+            let sideGap = gapX + sideExtraGap
+            let lettersStartX = blockLeft + floor((tenRowW - sevenW) / 2)
+            var rects: [CGRect] = []
+            rects.reserveCapacity(9)
+            // Left Shift (flush with Q's left edge)
+            rects.append(CGRect(x: blockLeft, y: y, width: max(20, lettersStartX - sideGap - blockLeft), height: rh))
+            // Z..M
+            var x = lettersStartX
+            for _ in 0..<7 {
+                rects.append(CGRect(x: x, y: y, width: letterW, height: rh))
+                x += letterW + gapX
+            }
+            // Right Backspace (symmetric width, flush with P's right edge)
+            let bsX = lettersStartX + sevenW + sideGap
+            rects.append(CGRect(x: bsX, y: y, width: max(20, blockRight - bsX), height: rh))
+            result.append(rects)
+            y += rh + gapY
+        }
+
+        // Row 4: Main bottom typing row [123, 符号, space, comma, dot, return]
+        do {
+            let rh = nextRowHeight()
+            let totalW = bottomWeights.reduce(0, +)
+            let usableW = tenRowW - gapX * CGFloat(bottomWeights.count - 1)
+            var x = blockLeft
+            var rects: [CGRect] = []
+            rects.reserveCapacity(bottomWeights.count)
+            for (idx, weight) in bottomWeights.enumerated() {
+                let w = (idx == bottomWeights.count - 1)
+                    ? max(20, blockRight - x)
+                    : floor(usableW * (weight / totalW))
+                rects.append(CGRect(x: x, y: y, width: w, height: rh))
+                x += w + gapX
+            }
+            result.append(rects)
+            y += rh + chinGap
+        }
+
+        // Row 5: iPhone-style bottom chin [globe, emoji] ... [size-toggle, dismiss]
+        do {
+            let actualChinH = max(24, padY + availH - y)
+            let globeW: CGFloat = compactPhone ? 68 : 82
+            let iconW: CGFloat = compactPhone ? 46 : 54
+            let innerGap: CGFloat = compactPhone ? 8 : 10
+            result.append([
+                CGRect(x: blockLeft, y: y, width: globeW, height: actualChinH),
+                CGRect(x: blockLeft + globeW + innerGap, y: y, width: iconW, height: actualChinH),
+                CGRect(x: blockRight - iconW * 2 - innerGap, y: y, width: iconW, height: actualChinH),
+                CGRect(x: blockRight - iconW, y: y, width: iconW, height: actualChinH),
+            ])
+        }
+
+        return result
+    }
+}
+
+/// Phone-style vertical left-sidebar symbol panel layout (modeled on WeChat / Sogou / iOS):
+/// - Left vertical rail: category tabs (e.g., 常用/中文/英文/邮箱/网址/数符)
+/// - Right grid: 4x8 single-char symbols OR 4x3 wide email/URL quick-insert chips
+/// - Bottom action bar: [返回] under sidebar, [123, 空格, ⌫, ↵] under symbol grid
+struct SymbolPanelLayout {
+    let tabRects: [CGRect]
+    let itemRects: [CGRect]
+    let bottomRects: [CGRect] // [back, 123, space, bs, ret]
+
+    init(in bounds: CGRect, tabCount: Int, itemCount: Int, columns: Int) {
+        let compactPhone = bounds.width < 500
+        let padX: CGFloat = compactPhone ? 6 : 10
+        let padY: CGFloat = compactPhone ? 6 : 7
+        let gap: CGFloat = compactPhone ? 4 : 6
+        let tabGap: CGFloat = compactPhone ? 3 : 4
+        let availW = max(120, bounds.width - padX * 2)
+        let availH = max(100, bounds.height - padY * 2)
+
+        let bottomH = max(36, min(48, floor(availH * 0.21)))
+        let contentH = max(60, availH - bottomH - gap)
+        let sidebarW: CGFloat = compactPhone ? 62 : 84
+        let gridX = padX + sidebarW + gap
+        let gridW = max(60, availW - sidebarW - gap)
+
+        // Left vertical category rail
+        var tabs: [CGRect] = []
+        let nTabs = max(1, tabCount)
+        let tabStep = (contentH + tabGap) / CGFloat(nTabs)
+        for i in 0..<nTabs {
+            let top = floor(CGFloat(i) * tabStep)
+            let bottom = (i == nTabs - 1) ? contentH : floor(CGFloat(i + 1) * tabStep) - tabGap
+            tabs.append(CGRect(x: padX, y: padY + top, width: sidebarW, height: max(18, bottom - top)))
+        }
+        self.tabRects = tabs
+
+        // Right symbol/chip grid
+        let cols = max(1, columns)
+        let rows = max(1, (itemCount + cols - 1) / cols)
+        let colStep = (gridW + gap) / CGFloat(cols)
+        let rowStep = (contentH + gap) / CGFloat(rows)
+        var items: [CGRect] = []
+        items.reserveCapacity(itemCount)
+        for idx in 0..<itemCount {
+            let r = idx / cols
+            let c = idx % cols
+            let x0 = floor(CGFloat(c) * colStep)
+            let x1 = (c == cols - 1) ? gridW : floor(CGFloat(c + 1) * colStep) - gap
+            let y0 = floor(CGFloat(r) * rowStep)
+            let y1 = (r == rows - 1) ? contentH : floor(CGFloat(r + 1) * rowStep) - gap
+            items.append(CGRect(x: gridX + x0, y: padY + y0,
+                                width: max(16, x1 - x0), height: max(16, y1 - y0)))
+        }
+        self.itemRects = items
+
+        // Bottom bar: [back (under sidebar), 123, space, bs, ret (under right grid)]
+        let botY = padY + contentH + gap
+        let actualBotH = max(24, padY + availH - botY)
+        var bottom: [CGRect] = [CGRect(x: padX, y: botY, width: sidebarW, height: actualBotH)]
+        let rightWeights: [CGFloat] = [1.4, 3.8, 1.5, 1.7]
+        let totalW = rightWeights.reduce(0, +)
+        let usableW = gridW - gap * CGFloat(rightWeights.count - 1)
+        var x = gridX
+        for (idx, weight) in rightWeights.enumerated() {
+            let w = (idx == rightWeights.count - 1)
+                ? max(20, gridX + gridW - x)
+                : floor(usableW * (weight / totalW))
+            bottom.append(CGRect(x: x, y: botY, width: w, height: actualBotH))
+            x += w + gap
+        }
+        self.bottomRects = bottom
     }
 }

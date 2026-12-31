@@ -141,6 +141,7 @@ struct TypingTests {
         try await checkShortcuts()
         checkCandidateInsertion()
         checkPanelSizes()
+        checkWindowAvoidance()
         checkNumberPad()
         let panel = KeyboardState()
         panel.previewText = ""
