@@ -1,0 +1,40 @@
+name: Build EldenKeyboard (Window Avoidance)
+
+on:
+  push:
+    branches: [build/window-avoidance-ci]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-keyboard:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Environment
+        run: |
+          sw_vers
+          xcodebuild -version || true
+          xcrun --sdk macosx --show-sdk-version
+
+      - name: Run EldenKeyboard unit tests
+        run: bash tools/EldenKeyboard/tests/run.sh
+
+      - name: Build EldenKeyboard.app (arm64)
+        run: |
+          OUT="$RUNNER_TEMP/elden-kbd"
+          mkdir -p "$OUT"
+          bash tools/EldenKeyboard/build_elden_keyboard.sh --out "$OUT"
+          ditto -c -k --sequesterRsrc --keepParent "$OUT/EldenKeyboard.app" "$OUT/EldenKeyboard-arm64.zip"
+          shasum -a 256 "$OUT/EldenKeyboard.app/Contents/MacOS/EldenKeyboard"
+
+      - name: Upload EldenKeyboard.app artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: EldenKeyboard-arm64
+          path: ${{ runner.temp }}/elden-kbd/EldenKeyboard-arm64.zip
+          retention-days: 7
